@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jetkvm/kvm/internal/api"
 	"github.com/jetkvm/kvm/internal/ota"
 
 	"github.com/erikdubbelboer/gspt"
@@ -168,6 +169,13 @@ func Main() {
 
 	//go RunFuseServer()
 	go RunWebServer()
+
+	// Agent-control REST API on a separate port from the WebRTC UI.
+	// Trusts the tailnet for access control; no auth in front of it.
+	go api.RunServer(appCtx, api.Config{
+		ListenAddr: api.DefaultListenAddr,
+		Version:    GetBuiltAppVersion(),
+	}, logger.With().Str("subsys", "api").Logger())
 
 	go RunWebSecureServer()
 	// Web secure server is started only if TLS mode is enabled
