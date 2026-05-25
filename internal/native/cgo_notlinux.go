@@ -123,6 +123,11 @@ func videoLogStatus() string {
 	return ""
 }
 
+func videoRequestSnapshot() error {
+	panicPlatformNotSupported()
+	return nil
+}
+
 func videoGetEDID() (string, error) {
 	panicPlatformNotSupported()
 	return "", nil

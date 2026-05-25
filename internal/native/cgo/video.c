@@ -23,6 +23,7 @@
 #include <assert.h>
 #include <sys/un.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include "video.h"
 #include "ctrl.h"
 #include "log.h"
@@ -38,6 +39,20 @@
 
 int sub_dev_fd = -1;
 #define VENC_CHANNEL 0
+
+// Parallel VENC channel typed as MJPEG. Each frame fed to it via
+// RK_MPI_VENC_SendFrame emerges from RK_MPI_VENC_GetStream as a complete
+// JPEG (SOI..EOI). We feed it only on snapshot request, so it sits idle
+// the rest of the time. Quality is fixed (FIXQP) to keep config trivial.
+#define JPEG_CHANNEL 1
+#define JPEG_QFACTOR 80
+#define SNAPSHOT_DIR "/userdata/jetkvm/snapshots"
+#define SNAPSHOT_PATH SNAPSHOT_DIR "/latest.jpg"
+// Temp file must live on the same filesystem as SNAPSHOT_PATH so rename(2)
+// can be atomic. /tmp is tmpfs, /userdata is a separate mount — rename
+// across them returns EXDEV.
+#define SNAPSHOT_TMP_PATH SNAPSHOT_DIR "/.latest.jpg.tmp"
+
 MB_POOL memPool = MB_INVALID_POOLID;
 
 bool sleep_mode_available = false;
@@ -46,6 +61,8 @@ float quality_factor = 1.0f;
 int codec_type = 0;
 
 static void *venc_read_stream(void *arg);
+static int32_t venc_jpeg_start(int32_t width, int32_t height, int32_t fps);
+static void venc_jpeg_stop(void);
 
 RK_U64 get_us()
 {
@@ -296,11 +313,22 @@ static int32_t venc_start(int32_t bitrate, int32_t max_bitrate, int32_t width, i
         return RK_FAILURE;
     }
 
+    // Best-effort: bring up the parallel JPEG channel. Failure here must
+    // not break H.264 streaming — snapshot just won't be available.
+    if (venc_jpeg_start(width, height, fps) != RK_SUCCESS)
+    {
+        log_warn("JPEG snapshot channel failed to start; snapshots disabled");
+    }
+
     return RK_SUCCESS;
 }
 
 static int32_t venc_stop()
 {
+    // Tear down JPEG side first so its reader thread joins before we
+    // destroy MMZ pool state that it might still be holding via stFrame.
+    venc_jpeg_stop();
+
     venc_running = false;
 
     int32_t ret;
@@ -326,6 +354,207 @@ static int32_t venc_stop()
     }
 
     return RK_SUCCESS;
+}
+
+// ---- JPEG snapshot channel ----------------------------------------------
+// Lives alongside the H.264 channel. The V4L2 dequeue loop checks the
+// atomic flag on each frame; when set, it fan-outs the same DMA frame to
+// JPEG_CHANNEL via a second SendFrame. The reader thread polls
+// RK_MPI_VENC_GetStream and atomically writes the JPEG bytes to disk.
+
+static atomic_bool snapshot_requested = ATOMIC_VAR_INIT(false);
+static atomic_bool jpeg_channel_ready = ATOMIC_VAR_INIT(false);
+static pthread_t *jpeg_read_thread = NULL;
+static volatile bool jpeg_running = false;
+
+static int snapshot_write_atomic(const void *data, size_t len)
+{
+    // Ensure the destination directory exists. mkdir is idempotent thanks
+    // to EEXIST handling.
+    if (mkdir(SNAPSHOT_DIR, 0755) != 0 && errno != EEXIST)
+    {
+        log_error("snapshot: mkdir %s failed: %s", SNAPSHOT_DIR, strerror(errno));
+        return -1;
+    }
+    int fd = open(SNAPSHOT_TMP_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+    {
+        log_error("snapshot: open %s failed: %s", SNAPSHOT_TMP_PATH, strerror(errno));
+        return -1;
+    }
+    ssize_t written = 0;
+    while ((size_t)written < len)
+    {
+        ssize_t n = write(fd, (const char *)data + written, len - written);
+        if (n < 0)
+        {
+            if (errno == EINTR) continue;
+            log_error("snapshot: write failed: %s", strerror(errno));
+            close(fd);
+            return -1;
+        }
+        written += n;
+    }
+    if (close(fd) != 0)
+    {
+        log_error("snapshot: close failed: %s", strerror(errno));
+        return -1;
+    }
+    if (rename(SNAPSHOT_TMP_PATH, SNAPSHOT_PATH) != 0)
+    {
+        log_error("snapshot: rename %s -> %s failed: %s",
+                  SNAPSHOT_TMP_PATH, SNAPSHOT_PATH, strerror(errno));
+        return -1;
+    }
+    log_info("snapshot written: %s (%zu bytes)", SNAPSHOT_PATH, len);
+    return 0;
+}
+
+static void *venc_jpeg_read_stream(void *arg)
+{
+    (void)arg;
+    VENC_STREAM_S stFrame;
+    stFrame.pstPack = malloc(sizeof(VENC_PACK_S));
+    if (stFrame.pstPack == NULL)
+    {
+        log_error("venc_jpeg_read_stream: malloc pstPack failed");
+        return NULL;
+    }
+    while (jpeg_running)
+    {
+        // Short timeout so we wake up promptly when jpeg_running flips
+        // false during shutdown.
+        int32_t s32Ret = RK_MPI_VENC_GetStream(JPEG_CHANNEL, &stFrame, 200);
+        if (s32Ret == RK_SUCCESS)
+        {
+            void *pData = RK_MPI_MB_Handle2VirAddr(stFrame.pstPack->pMbBlk);
+            (void)snapshot_write_atomic(pData, (size_t)stFrame.pstPack->u32Len);
+            int32_t rel = RK_MPI_VENC_ReleaseStream(JPEG_CHANNEL, &stFrame);
+            if (rel != RK_SUCCESS)
+            {
+                log_error("JPEG ReleaseStream fail %x", rel);
+            }
+        }
+        else if (s32Ret == RK_ERR_VENC_BUF_EMPTY)
+        {
+            continue;
+        }
+        else
+        {
+            // Non-fatal: log and back off slightly. JPEG channel may
+            // temporarily fail GetStream during reconfig; H.264 stream
+            // continues regardless.
+            log_trace("JPEG GetStream non-success: %x", s32Ret);
+            usleep(50000);
+        }
+    }
+    free(stFrame.pstPack);
+    log_info("exiting venc_jpeg_read_stream");
+    return NULL;
+}
+
+static int32_t venc_jpeg_start(int32_t width, int32_t height, int32_t fps)
+{
+    VENC_CHN_ATTR_S stAttr;
+    memset(&stAttr, 0, sizeof(VENC_CHN_ATTR_S));
+
+    // Encoder attributes — MJPEG codec, same input pixel format as H.264.
+    stAttr.stVencAttr.enType = RK_VIDEO_ID_MJPEG;
+    stAttr.stVencAttr.enPixelFormat = RK_FMT_YUV422_YUYV;
+    stAttr.stVencAttr.u32PicWidth = width;
+    stAttr.stVencAttr.u32PicHeight = height;
+    stAttr.stVencAttr.u32VirWidth = RK_ALIGN_16(width);
+    stAttr.stVencAttr.u32VirHeight = RK_ALIGN_16(height);
+    stAttr.stVencAttr.u32StreamBufCnt = 2;
+    stAttr.stVencAttr.u32BufSize = width * height * 3 / 2;
+    stAttr.stVencAttr.enMirror = MIRROR_NONE;
+
+    // Fixed-QP rate control — simpler than CBR/VBR, and we don't care
+    // about steady bitrate for occasional snapshots.
+    stAttr.stRcAttr.enRcMode = VENC_RC_MODE_MJPEGFIXQP;
+    stAttr.stRcAttr.stMjpegFixQp.u32SrcFrameRateNum = fps;
+    stAttr.stRcAttr.stMjpegFixQp.u32SrcFrameRateDen = 1;
+    stAttr.stRcAttr.stMjpegFixQp.fr32DstFrameRateNum = fps;
+    stAttr.stRcAttr.stMjpegFixQp.fr32DstFrameRateDen = 1;
+    stAttr.stRcAttr.stMjpegFixQp.u32Qfactor = JPEG_QFACTOR;
+
+    int32_t ret = RK_MPI_VENC_CreateChn(JPEG_CHANNEL, &stAttr);
+    if (ret != RK_SUCCESS)
+    {
+        log_error("JPEG VENC_CreateChn failed: %#x", ret);
+        return ret;
+    }
+
+    // Receive frames as we send them; SendFrame is the gate, not s32RecvPicNum.
+    VENC_RECV_PIC_PARAM_S stRecvParam;
+    memset(&stRecvParam, 0, sizeof(VENC_RECV_PIC_PARAM_S));
+    stRecvParam.s32RecvPicNum = -1;
+    ret = RK_MPI_VENC_StartRecvFrame(JPEG_CHANNEL, &stRecvParam);
+    if (ret != RK_SUCCESS)
+    {
+        log_error("JPEG VENC_StartRecvFrame failed: %#x", ret);
+        RK_MPI_VENC_DestroyChn(JPEG_CHANNEL);
+        return ret;
+    }
+
+    jpeg_running = true;
+    jpeg_read_thread = malloc(sizeof(pthread_t));
+    if (pthread_create(jpeg_read_thread, NULL, venc_jpeg_read_stream, NULL) != 0)
+    {
+        log_error("JPEG pthread_create failed");
+        free(jpeg_read_thread);
+        jpeg_read_thread = NULL;
+        jpeg_running = false;
+        RK_MPI_VENC_StopRecvFrame(JPEG_CHANNEL);
+        RK_MPI_VENC_DestroyChn(JPEG_CHANNEL);
+        return RK_FAILURE;
+    }
+
+    atomic_store(&jpeg_channel_ready, true);
+    log_info("JPEG snapshot channel ready (%dx%d @ qfactor=%d)", width, height, JPEG_QFACTOR);
+    return RK_SUCCESS;
+}
+
+static void venc_jpeg_stop(void)
+{
+    if (!atomic_load(&jpeg_channel_ready))
+    {
+        return;
+    }
+    atomic_store(&jpeg_channel_ready, false);
+    atomic_store(&snapshot_requested, false);
+
+    jpeg_running = false;
+    if (jpeg_read_thread != NULL)
+    {
+        pthread_join(*jpeg_read_thread, NULL);
+        free(jpeg_read_thread);
+        jpeg_read_thread = NULL;
+    }
+    int32_t ret = RK_MPI_VENC_StopRecvFrame(JPEG_CHANNEL);
+    if (ret != RK_SUCCESS)
+    {
+        log_error("JPEG StopRecvFrame failed: %#x", ret);
+    }
+    ret = RK_MPI_VENC_DestroyChn(JPEG_CHANNEL);
+    if (ret != RK_SUCCESS)
+    {
+        log_error("JPEG DestroyChn failed: %#x", ret);
+    }
+}
+
+// Exposed via ctrl.h. Arms the next-frame tap. Safe to call from any
+// thread (the Go SIGUSR1 handler calls this). The actual JPEG encode +
+// disk write happen on the V4L2 dispatch thread and the JPEG reader thread.
+int jetkvm_request_snapshot(void)
+{
+    if (!atomic_load(&jpeg_channel_ready))
+    {
+        log_warn("snapshot requested but JPEG channel not ready (is video streaming?)");
+        return -1;
+    }
+    atomic_store(&snapshot_requested, true);
+    return 0;
 }
 
 struct buffer
@@ -746,6 +975,20 @@ void *run_video_stream(void *arg)
                     retried = true;
                     usleep(1000llu);
                     goto retry_send_frame;
+                }
+            }
+
+            // Snapshot tap: when armed, fan the same DMA frame out to the
+            // JPEG channel. atomic_exchange clears the flag in one shot
+            // so concurrent USR1 signals coalesce to a single snapshot.
+            if (atomic_exchange(&snapshot_requested, false))
+            {
+                if (atomic_load(&jpeg_channel_ready))
+                {
+                    if (RK_MPI_VENC_SendFrame(JPEG_CHANNEL, &stFrame, 200) != RK_SUCCESS)
+                    {
+                        log_warn("JPEG SendFrame failed; snapshot dropped");
+                    }
                 }
             }
 
