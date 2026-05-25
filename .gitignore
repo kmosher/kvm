@@ -18,3 +18,7 @@ ui/reports
 
 # compiled remote-agent test binary
 e2e/remote-agent/remote-agent
+
+# Crash dumps from Apple Silicon Rosetta builds (gcc/cgo segfaults).
+core
+**/core
