@@ -237,3 +237,15 @@ func (n *Native) VideoGetStreamingStatus() VideoStreamingStatus {
 
 	return videoGetStreamingStatus()
 }
+
+// VideoRequestSnapshot arms a single hardware-JPEG snapshot of the next
+// captured frame. The image is written to /userdata/jetkvm/snapshots/latest.jpg
+// by a parallel MJPEG VENC channel inside the native process; this call
+// only sets the flag and returns. Returns an error if video isn't
+// streaming (no JPEG channel to feed).
+func (n *Native) VideoRequestSnapshot() error {
+	n.videoLock.Lock()
+	defer n.videoLock.Unlock()
+
+	return videoRequestSnapshot()
+}

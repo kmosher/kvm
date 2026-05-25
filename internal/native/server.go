@@ -139,6 +139,27 @@ func RunNativeProcess(binaryName string) {
 		go monitorCrashSignal(appCtx, &logger, nativeInstance)
 	}
 
+	// SIGUSR1 → trigger a single JPEG snapshot via the parallel VENC
+	// channel. Lets external tooling (ssh in, `kill -USR1 $(pidof ...)`)
+	// grab a hardware-encoded JPEG of the current HDMI output without
+	// going through the WebRTC video path.
+	go func() {
+		snapChan := make(chan os.Signal, 1)
+		signal.Notify(snapChan, syscall.SIGUSR1)
+		for {
+			select {
+			case <-snapChan:
+				if err := nativeInstance.VideoRequestSnapshot(); err != nil {
+					logger.Warn().Err(err).Msg("snapshot request failed")
+				} else {
+					logger.Info().Msg("snapshot armed for next frame")
+				}
+			case <-appCtx.Done():
+				return
+			}
+		}
+	}()
+
 	// Signal that we're ready by writing handshake message to stdout (for parent to read)
 	// Stdout.Write is used to avoid buffering the message
 	_, err = os.Stdout.Write([]byte(proxyOptions.HandshakeMessage + "\n"))

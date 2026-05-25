@@ -71,6 +71,13 @@ void video_report_format(bool ready, const char *error, u_int16_t width, u_int16
 void video_send_format_report();
 int video_send_frame(const uint8_t *frame, ssize_t len);
 
+// Request a single hardware-JPEG snapshot of the next captured frame.
+// The frame is encoded by a dedicated VENC channel and written atomically
+// to /userdata/jetkvm/snapshots/latest.jpg. Returns 0 if the request was
+// armed, non-zero if the JPEG channel isn't initialized (e.g. video isn't
+// currently streaming).
+int jetkvm_request_snapshot(void);
+
 
 
 #endif //VIDEO_DAEMON_CTRL_H

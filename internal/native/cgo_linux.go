@@ -188,6 +188,21 @@ func videoLogStatus() string {
 	return C.GoString(logStatus)
 }
 
+// videoRequestSnapshot arms the next-frame JPEG snapshot. The C side
+// fans out the next captured V4L2 frame to a parallel MJPEG VENC channel
+// and writes the result to /userdata/jetkvm/snapshots/latest.jpg.
+// Returns nil on successful arm; an error if the JPEG channel isn't ready
+// (typically because video isn't currently streaming).
+func videoRequestSnapshot() error {
+	cgoLock.Lock()
+	defer cgoLock.Unlock()
+
+	if ret := C.jetkvm_request_snapshot(); ret != 0 {
+		return fmt.Errorf("snapshot request rejected (ret=%d, is video streaming?)", int(ret))
+	}
+	return nil
+}
+
 func uiSetVar(name string, value string) {
 	cgoLock.Lock()
 	defer cgoLock.Unlock()
