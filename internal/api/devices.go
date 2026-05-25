@@ -265,7 +265,13 @@ func triggerSnapshot(timeout time.Duration) ([]byte, time.Time, error) {
 		}
 		return data, st.ModTime(), nil
 	}
-	return nil, time.Time{}, errors.New("snapshot timeout — native subprocess produced no new frame")
+	// Most likely cause of timeout: no V4L2 frame arrived during the
+	// window, i.e. the HDMI input has no active signal. Distinguishing
+	// that from a JPEG-channel failure would need IPC to the native
+	// subprocess; for now the user-actionable hint is good enough.
+	return nil, time.Time{}, fmt.Errorf(
+		"snapshot timeout after %s — most likely no HDMI signal (host off, suspended, or cable loose); "+
+			"check `GET /api/v1/state` for the latest reported video state", timeout)
 }
 
 // ---------- video state (read from /sys, /proc) ---------------------------

@@ -77,17 +77,11 @@ func (s *Server) handlePostSnapshot(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Pre-flight: surface the most useful failure mode (no video signal)
-	// with a clear error instead of waiting out the timeout. The native
-	// subprocess won't produce a JPEG if V4L2 isn't delivering frames.
-	if vs := readVideoStreamState(); vs != nil {
-		if ready, _ := vs["ready"].(bool); !ready {
-			writeError(w, http.StatusServiceUnavailable,
-				"no video signal — HDMI input not active (check `GET /api/v1/state` for details)")
-			return
-		}
-	}
-
+	// No pre-flight on the proc-title-derived `video.ready` flag: that's
+	// event-driven from the native subprocess and can briefly lag the
+	// real camera state (e.g. during HDMI re-negotiation). Just attempt
+	// the snapshot; if no V4L2 frame lands inside `timeout`, the
+	// triggerSnapshot timeout is the authoritative "no signal" answer.
 	data, mtime, err := triggerSnapshot(timeout)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
