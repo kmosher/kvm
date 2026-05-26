@@ -126,6 +126,37 @@ func mountImage(imagePath string) error {
 	return nil
 }
 
+// MountBuiltInImageAPI is the exported entry point used by the REST API.
+// It runs the full storage transition: switch CDROM/disk mode (which
+// rebinds the gadget and recovers HID handles when the mode actually
+// changes) and then performs the eject-first + double-set image swap.
+//
+// filename must be a basename under /userdata/jetkvm/images. mode is
+// "cdrom" or "disk".
+func MountBuiltInImageAPI(filename, mode string) error {
+	var asCDROM bool
+	switch mode {
+	case "cdrom":
+		asCDROM = true
+	case "disk", "file", "":
+		asCDROM = false
+	default:
+		return fmt.Errorf("unknown mount mode: %s", mode)
+	}
+	if err := setMassStorageMode(asCDROM); err != nil {
+		return fmt.Errorf("set mass storage mode: %w", err)
+	}
+	return rpcMountBuiltInImage(filename)
+}
+
+// UnmountBuiltInImageAPI ejects the currently-mounted image.
+func UnmountBuiltInImageAPI() error {
+	if err := setMassStorageImage(""); err != nil {
+		return fmt.Errorf("eject mass storage image: %w", err)
+	}
+	return nil
+}
+
 var nbdDevice *NBDDevice
 
 const imagesFolder = "/userdata/jetkvm/images"

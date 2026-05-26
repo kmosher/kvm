@@ -20,6 +20,14 @@ import (
 	"time"
 )
 
+// StorageMount and StorageUnmount are wired in from package kvm at
+// startup (see cmd/jetkvm_app/main.go). We avoid importing kvm here
+// directly because kvm imports this package.
+var (
+	StorageMount   func(filename, mode string) error
+	StorageUnmount func() error
+)
+
 const (
 	hidKeyboardDev = "/dev/hidg0"
 	powerSerialDev = "/dev/ttyS3"
@@ -138,36 +146,28 @@ func readCDROMMode() (bool, error) {
 	return strings.TrimSpace(string(b)) == "1", nil
 }
 
-// mountImage writes the absolute image path to the LUN file. The mode
-// argument toggles the CDROM advertisement (1 = read-only optical, 0 =
-// writable disk). Pass an empty mode to leave the current setting.
+// mountImage hands off to the kvm-package wrapper that runs the full
+// storage transition: set CDROM mode (rebinding the gadget + recovering
+// HID handles when the mode actually changes) and then perform the
+// eject-first + double-set image swap. Naively writing the LUN file once
+// from here (the previous implementation) left the host without a
+// re-enumeration so BIOS never saw the new media.
 func mountImage(filename string, mode string) error {
 	full := filepath.Join(imagesDir, filename)
 	if _, err := os.Stat(full); err != nil {
 		return fmt.Errorf("image not staged: %w", err)
 	}
-
-	if mode != "" {
-		var b string
-		switch mode {
-		case "cdrom":
-			b = "1"
-		case "disk", "file":
-			b = "0"
-		default:
-			return fmt.Errorf("unknown mount mode: %s", mode)
-		}
-		if err := os.WriteFile(massStorageCDROM, []byte(b), 0o644); err != nil {
-			return fmt.Errorf("set cdrom mode: %w", err)
-		}
+	if StorageMount == nil {
+		return errors.New("storage mount not wired (StorageMount nil)")
 	}
-
-	return os.WriteFile(massStorageLUN, []byte(full), 0o644)
+	return StorageMount(filename, mode)
 }
 
 func unmountImage() error {
-	// The LUN gadget treats an empty string as "no media inserted".
-	return os.WriteFile(massStorageLUN, []byte{}, 0o644)
+	if StorageUnmount == nil {
+		return errors.New("storage unmount not wired (StorageUnmount nil)")
+	}
+	return StorageUnmount()
 }
 
 func listImages() ([]string, error) {

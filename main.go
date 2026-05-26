@@ -172,6 +172,11 @@ func Main() {
 
 	// Agent-control REST API on a separate port from the WebRTC UI.
 	// Trusts the tailnet for access control; no auth in front of it.
+	// Wire the storage mount helpers from this package into the api
+	// package's function hooks — direct import would be a cycle since
+	// main.go is package kvm and api/ is below it.
+	api.StorageMount = MountBuiltInImageAPI
+	api.StorageUnmount = UnmountBuiltInImageAPI
 	go api.RunServer(appCtx, api.Config{
 		ListenAddr: api.DefaultListenAddr,
 		Version:    GetBuiltAppVersion(),
